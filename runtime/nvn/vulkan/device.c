@@ -788,6 +788,7 @@ static void create_device(void) {
     x_pw = x_pw && have_pid.presentId && have_pw.presentWait;
     if (x_pw) ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME, ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     if (!have12.shaderOutputLayer) LOG("[vk] warning: no shaderOutputLayer (vertex shaders choosing the render target layer)\n");
+    bool radv_fixed_state = false;
     {   // what the driver offers for building pipelines (one line, for #92 reports)
         VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 pr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
@@ -803,6 +804,12 @@ static void create_device(void) {
         snprintf(eds3, sizeof eds3, "not in this build's headers");
 #endif
         vkGetPhysicalDeviceProperties2(g_vk.phys, &pr);
+        // RADV 26.3.1 can crash at vkCmdDraw with dynamic depth state.
+        // Bake depth state into the pipeline on that release.
+        unsigned major, minor, patch;
+        radv_fixed_state = drv.driverID == VK_DRIVER_ID_MESA_RADV &&
+                           sscanf(drv.driverInfo, "Mesa %u.%u.%u", &major, &minor, &patch) == 3 &&
+                           major == 26 && minor == 3 && patch == 1;
 #ifdef VK_EXT_graphics_pipeline_library
         if (gpl_ext)
             snprintf(gpl, sizeof gpl, "%s (fast linking %s, independent interpolation decoration %s)",
@@ -999,6 +1006,11 @@ static void create_device(void) {
         vkp_vkCmdSetCullMode = NULL, vkp_vkCmdSetFrontFace = NULL, vkp_vkCmdSetPrimitiveTopology = NULL,
         vkp_vkCmdSetDepthTestEnable = NULL, vkp_vkCmdSetDepthWriteEnable = NULL, vkp_vkCmdSetDepthCompareOp = NULL,
         vkp_vkCmdSetStencilTestEnable = NULL, vkp_vkCmdSetStencilOp = NULL;
+    g_vkc.fixed_depth = g_vkc.no_eds1 || radv_fixed_state;
+    if (g_vkc.fixed_depth)
+        vkp_vkCmdSetDepthTestEnable = NULL, vkp_vkCmdSetDepthWriteEnable = NULL, vkp_vkCmdSetDepthCompareOp = NULL;
+    if (radv_fixed_state)
+        LOG("[vk] RADV 26.3.1: using fixed depth state\n");
     g_vkc.no_eds2 = !vkp_vkCmdSetDepthBiasEnable || !vkp_vkCmdSetPrimitiveRestartEnable;
     if (g_vkc.no_eds2) vkp_vkCmdSetDepthBiasEnable = NULL, vkp_vkCmdSetPrimitiveRestartEnable = NULL;
     LOG("[vk] Vulkan %u.%u%s: dynamic rendering %s, synchronization2 %s, extended dynamic state %s / %s\n",

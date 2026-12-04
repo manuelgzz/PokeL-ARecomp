@@ -1918,7 +1918,8 @@ static const VkDynamicState *dyn_states(uint32_t *n) {
     if (!c) {
         VkDynamicState t[NDYN];
         for (uint32_t i = 0; i < NDYN; i++)
-            if (!(g_vkc.no_eds1 && i >= 7 && i <= 14) && !(g_vkc.no_eds2 && i >= 15)) t[c++] = DYN[i];
+            if (!(g_vkc.no_eds1 && i >= 7 && i <= 14) && !(g_vkc.no_eds2 && i >= 15) &&
+                !(g_vkc.fixed_depth && i >= 10 && i <= 12)) t[c++] = DYN[i];
         memcpy(d, t, sizeof t);
         atomic_store(&nd, c);
     }
@@ -1997,8 +1998,9 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         if ((int)i == index) cba[i].colorWriteMask = mask & 0xF;
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = pass_ncolor, .pAttachments = cba};
-    if (g_vkc.no_eds1) {  // (what clear() sets as dynamic state otherwise)
+    if (g_vkc.fixed_depth)
         ds.depthTestEnable = ds.depthWriteEnable = depth, ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    if (g_vkc.no_eds1) {  // (what clear() sets as dynamic state otherwise)
         ds.stencilTestEnable = stencil;
         ds.front = ds.back = (VkStencilOpState){VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
                                                 VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, 0};
@@ -2908,10 +2910,13 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
     c->ms = (VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     c->ds = (VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (g_vkc.fixed_depth) {
+        const FixedState *f = &k->fx;
+        c->ds.depthTestEnable = f->dt, c->ds.depthWriteEnable = f->dw, c->ds.depthCompareOp = (VkCompareOp)f->dop;
+    }
     if (g_vkc.no_eds1) {
         const FixedState *f = &k->fx;
         if (!k->restart) c->ia.topology = (VkPrimitiveTopology)f->topo;  // (restart: its strip, above)
-        c->ds.depthTestEnable = f->dt, c->ds.depthWriteEnable = f->dw, c->ds.depthCompareOp = (VkCompareOp)f->dop;
         c->ds.stencilTestEnable = f->sten;
         for (int s = 0; s < 2; s++) {
             VkStencilOpState *o = s ? &c->ds.back : &c->ds.front;
@@ -2980,7 +2985,13 @@ static void build_pipeline(void *arg) {
         if (t_worker == MAX_WORKERS && ENV("LARECOMP_TEST_COMPILE_CRASH_URGENT") && !atomic_exchange(&urgent_once, 1))
             *(volatile int *)(uintptr_t)8 = 1;
     }
+    // Log before entering the driver so the shader pair is visible even if compilation crashes.
+    bool trace = ENV("LARECOMP_PIPELINE_TRACE") != NULL;
+    if (trace) LOG("[vk] graphics pipeline begin vs=%016llx fs=%016llx flags=0x%x\n",
+                   (unsigned long long)t_build_vs, (unsigned long long)t_build_fs, (unsigned)c.pi.flags);
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &c.pi, NULL, &pp->pipe);
+    if (trace) LOG("[vk] graphics pipeline end vs=%016llx fs=%016llx result=%d\n",
+                   (unsigned long long)t_build_vs, (unsigned long long)t_build_fs, (int)r);
     t_build_vs = t_build_fs = 0;
     t_build_state = NULL;
     SLOW_FEEDBACK_HIT();
@@ -4551,10 +4562,14 @@ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no
 // The whole heap as one userptr import (not chunks) on AMD: each submission has amdgpu check all of its pages
 static bool heap_whole_userptr(void) { return gmem_userptr && !gc_lazy && g_vk.props.vendorID == 0x1002; }
 
-void backend_guest_heap_prepare(void) {
+void backend_guest_heap_prepare(bool graphics_use_heap) {
     gmem_userptr = false;
 #ifdef __linux__
-    guest_heap_dmabuf();
+    // Arceus shaders address the separate physical pool selected by gwin_pick().
+    // Prebinding HEAP_BASE here would make gmem_info() reuse the wrong buffer.
+    if (graphics_use_heap) guest_heap_dmabuf();
+#else
+    (void)graphics_use_heap;
 #endif
     if (!g_vk.dev) return;
     gmem_chunk_shift();  // (the chunk / lazy decision, before the first draw binds anything)
@@ -7344,7 +7359,7 @@ static void draw_(CmdRec *r, bool indexed) {
     uint8_t restart = g_vkc.no_eds2 && st.prim_restart && native && (mode == 3 || mode == 5);  // (as SS_PRE below)
     FixedState fx;
     fixed_state(&fx, vkey.flip_x, vkey.flip_y, native, topo);
-    bool memo_on = key_memo_on() && !g_vkc.no_eds1;  // (no extended dynamic state: the whole fixed state is in the key)
+    bool memo_on = key_memo_on() && !g_vkc.fixed_depth;  // (the memo does not track fixed depth)
     if (memo_on && !pr->pmemo) pr->pmemo = calloc(1, sizeof *pr->pmemo);
     struct PipeMemo *pm = memo_on ? pr->pmemo : NULL;
     int nat = st.nattrib < 0 ? 0 : st.nattrib > 16 ? 16 : st.nattrib, nst = st.nstream < 0 ? 0 : st.nstream > 16 ? 16 : st.nstream;
@@ -7367,6 +7382,11 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         k.depth_clamp = dclamp, k.restart = restart;
         if (g_vkc.no_eds1) k.fx = fx;
+        else if (g_vkc.fixed_depth) {
+            k.fx.dt = fx.dt;
+            k.fx.dw = fx.dw;
+            k.fx.dop = fx.dop;
+        }
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
         KvEnt *pslot = kv_find(&pipe_kv, ph);
