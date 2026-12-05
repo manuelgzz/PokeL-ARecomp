@@ -44,6 +44,7 @@ typedef struct {
     bool sync1;    // no synchronization2: barriers, submits and timestamps through the Vulkan 1.0 commands
     bool render_pass;  // no dynamic rendering: render passes and framebuffers (compat_rp.c)
     bool fixed_depth; // depth test, write, and compare are baked into the pipeline
+    bool honor_color_depth_clamp; // honor the guest's depth clamp in color passes
     bool no_eds1;      // no extended dynamic state: cull mode, front face, topology, depth and stencil test state in
                        // the pipeline key (exec.c FixedState)
     bool no_eds2;      // no extended dynamic state 2: primitive restart in the pipeline key, depth bias always on in

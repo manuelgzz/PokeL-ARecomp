@@ -89,6 +89,8 @@ void shader_rec_format(const ShaderRec *r, char *out, size_t n) {
         for (int k = 0; k < 8; k++) PUT("%02x", r->blend[i][k]);
     }
     PUT(" k=%u t=%u p=%u", r->a2c, r->topo, r->poly_fill);
+    if (r->has_fixed_depth)
+        PUT(" z=%u,%u,%u,%u,%u", r->depth_test, r->depth_write, r->depth_compare, r->depth_clamp, r->restart);
 #undef PUT
 }
 
@@ -175,6 +177,20 @@ bool shader_rec_parse(const char *line, ShaderRec *r) {
     if ((v = field(line, "k"))) r->a2c = (uint8_t)strtoul(v, NULL, 16);
     r->topo = (v = field(line, "t")) ? (uint8_t)strtoul(v, NULL, 16) : 2;
     r->poly_fill = (v = field(line, "p")) ? (uint8_t)strtoul(v, NULL, 16) : 1;
+    if ((v = field(line, "z"))) {
+        unsigned test, write, compare, clamp, restart;
+        int end = 0;
+        if (sscanf(v, "%u,%u,%u,%u,%u%n", &test, &write, &compare, &clamp, &restart, &end) != 5 ||
+            (v[end] && v[end] != ' ' && v[end] != '\n' && v[end] != '\r') ||
+            test > 1 || write > 1 || compare > 7 || clamp > 1 || restart > 1)
+            return false;
+        r->has_fixed_depth = true;
+        r->depth_test = test;
+        r->depth_write = write;
+        r->depth_compare = compare;
+        r->depth_clamp = clamp;
+        r->restart = restart;
+    }
     return r->vs && r->fs;
 }
 

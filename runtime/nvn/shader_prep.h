@@ -42,6 +42,9 @@ typedef struct {
     uint8_t a2c;             // alpha to coverage
     uint8_t topo;            // primitive class: 0 points, 1 lines, 2 triangles
     uint8_t poly_fill;       // filled polygons (0: lines)
+    bool has_fixed_depth;
+    uint8_t depth_test, depth_write, depth_compare;
+    uint8_t depth_clamp, restart;
     uint32_t local[3];       // compute: local size
 } ShaderRec;
 

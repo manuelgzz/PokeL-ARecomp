@@ -1907,24 +1907,14 @@ static const VkDynamicState DYN[] = {
 #define NDYN (sizeof DYN / sizeof DYN[0])
 // The dynamic states the pipelines take: without extended dynamic state 1 / 2 (vk.h VkCompat), their states (DYN[7..14],
 // DYN[15..16]) go into the pipelines instead.
-// (made once, but by whichever builds come first - Pokémon Z-A's startup shader preparation starts dozens on the
-// workers at once: each fills its own copy and stores the same values, then the count. The shared count it counted up
-// before ran past the array when two threads filled it together - garbage dynamic states, an NVIDIA driver crash in
-// vkCreateGraphicsPipelines about 1 start in 6)
-static const VkDynamicState *dyn_states(uint32_t *n) {
-    static VkDynamicState d[NDYN];
-    static _Atomic uint32_t nd;
-    uint32_t c = atomic_load(&nd);
-    if (!c) {
-        VkDynamicState t[NDYN];
-        for (uint32_t i = 0; i < NDYN; i++)
-            if (!(g_vkc.no_eds1 && i >= 7 && i <= 14) && !(g_vkc.no_eds2 && i >= 15) &&
-                !(g_vkc.fixed_depth && i >= 10 && i <= 12)) t[c++] = DYN[i];
-        memcpy(d, t, sizeof t);
-        atomic_store(&nd, c);
+static uint32_t fill_dyn_states(VkDynamicState *states) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < NDYN; i++) {
+        if ((g_vkc.no_eds1 && i >= 7 && i <= 14) || (g_vkc.no_eds2 && i >= 15) ||
+            (g_vkc.fixed_depth && i >= 10 && i <= 12)) continue;
+        states[count++] = DYN[i];
     }
-    *n = c;
-    return d;
+    return count;
 }
 
 // Fixed-function state that isn't part of a pipeline is set explicitly on every bind (it persists across pipelines).
@@ -2006,10 +1996,8 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                                 VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, 0};
         rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     }
-    uint32_t ndyn;
-    const VkDynamicState *dyns = dyn_states(&ndyn);  // (Vulkan 1.2 without extended dynamic state: fewer)
     VkDynamicState dyn[NDYN + 1];
-    memcpy(dyn, dyns, ndyn * sizeof *dyn);
+    uint32_t ndyn = fill_dyn_states(dyn);
     fullscreen_vertex_dyn(dyn, &ndyn, NDYN + 1);
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = ndyn, .pDynamicStates = dyn};
@@ -2940,9 +2928,7 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
     }
     c->cb = (VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                   .attachmentCount = k->ncolor, .pAttachments = c->cba};
-    uint32_t ndyn;
-    const VkDynamicState *dyns = dyn_states(&ndyn);  // (Vulkan 1.2 without extended dynamic state: fewer)
-    memcpy(c->dyn, dyns, ndyn * sizeof *dyns);
+    uint32_t ndyn = fill_dyn_states(c->dyn);
     if (g_vk.vids) c->dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
     c->dy = (VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                                .dynamicStateCount = ndyn, .pDynamicStates = c->dyn};
@@ -2986,7 +2972,7 @@ static void build_pipeline(void *arg) {
             *(volatile int *)(uintptr_t)8 = 1;
     }
     // Log before entering the driver so the shader pair is visible even if compilation crashes.
-    bool trace = ENV("LARECOMP_PIPELINE_TRACE") != NULL;
+    bool trace = getenv("LARECOMP_PIPELINE_TRACE") != NULL;
     if (trace) LOG("[vk] graphics pipeline begin vs=%016llx fs=%016llx flags=0x%x\n",
                    (unsigned long long)t_build_vs, (unsigned long long)t_build_fs, (unsigned)c.pi.flags);
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &c.pi, NULL, &pp->pipe);
@@ -6500,6 +6486,13 @@ static void prep_pipeline(void *arg) {
     const PipeIn in = {r->attrib, r->nattrib, r->stream, r->nstream, r->color, r->channel_mask, r->blend_on, r->blend,
                        r->a2c, r->topo, r->poly_fill};
     pipe_key_fill(&a->pp->k, pr, &in, color, ncolor, depth, stencil, r->samples ? r->samples : 1, NULL);
+    if (g_vkc.fixed_depth) {
+        a->pp->k.fx.dt = r->depth_test;
+        a->pp->k.fx.dw = r->depth_write;
+        a->pp->k.fx.dop = r->depth_compare;
+        a->pp->k.depth_clamp = r->depth_clamp;
+        a->pp->k.restart = g_vkc.no_eds2 && r->restart;
+    }
     uint64_t ph = hash_words(0xcbf29ce484222325ull, &a->pp->k, sizeof a->pp->k);
     if (!ph) ph = 1;
     // Another record makes the same pipeline (with dynamic vertex input: every record differing only in its vertex
@@ -6573,6 +6566,8 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
     }
     // (a translation that fails later counts as prepared here: renderer_prepare_end logs those)
     if (atomic_load(&p->state) == 2) return false;
+    // Older records can still warm the shaders, but lack the state for this pipeline.
+    if (g_vkc.no_eds1 || (g_vkc.fixed_depth && !r->has_fixed_depth)) return true;
     PrepPipe *a = calloc(1, sizeof *a);
     a->pp = calloc(1, sizeof *a->pp);
     a->pp->k.prog = p;
@@ -6861,7 +6856,7 @@ static void xfb_note(void) {
 }
 
 // The draw's state as a variant record (shader_prep.h; as renderer.m: both backends record the same lines)
-static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
+static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode, const PipeKey *key) {
     memset(r, 0, sizeof *r);
     r->kind = 'G';
     r->vs = shader_stage_hash(&st.program->stages[0]);
@@ -6892,6 +6887,14 @@ static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
     r->a2c = st.ms[0xC] != 0;
     r->topo = shader_topo_class(mode);
     r->poly_fill = st.poly[2] != 1;
+    if (g_vkc.fixed_depth && !g_vkc.no_eds1) {
+        r->has_fixed_depth = true;
+        r->depth_test = key->fx.dt;
+        r->depth_write = key->fx.dw;
+        r->depth_compare = key->fx.dop;
+        r->depth_clamp = key->depth_clamp;
+        r->restart = key->restart;
+    }
 }
 
 // LARECOMP_PREP_CHECK=1 (diagnostics): a pipeline the game builds although its shaders were prepared - logs the
@@ -7355,7 +7358,8 @@ static void draw_(CmdRec *r, bool indexed) {
     static int noclamp = -1, clamp_color = -1;  // LARECOMP_VK_NO_DEPTH_CLAMP=1: ignored; LARECOMP_VK_CLAMP_COLOR=1: in every pass
     if (noclamp < 0) noclamp = ENV("LARECOMP_VK_NO_DEPTH_CLAMP") != NULL, clamp_color = ENV("LARECOMP_VK_CLAMP_COLOR") != NULL;
     bool square_depth = st.rt.depth && st.rt.depth->width == st.rt.depth->height;
-    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_ncolor || !pass_depth || square_depth || clamp_color);
+    bool allow_color_clamp = clamp_color || (!g_game_is_la && g_vkc.honor_color_depth_clamp);
+    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_ncolor || !pass_depth || square_depth || allow_color_clamp);
     uint8_t restart = g_vkc.no_eds2 && st.prim_restart && native && (mode == 3 || mode == 5);  // (as SS_PRE below)
     FixedState fx;
     fixed_state(&fx, vkey.flip_x, vkey.flip_y, native, topo);
@@ -7394,7 +7398,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (!pp) {
             if (shader_rec_recording()) {
                 ShaderRec rec;
-                rec_from_state(&rec, vkey.flip_x, mode);
+                rec_from_state(&rec, vkey.flip_x, mode, &k);
                 shader_rec_note(&rec);
                 shader_seen_code(rec.vs, &st.program->stages[0]);  // (their code for the next start's preparation)
                 shader_seen_code(rec.fs, &st.program->stages[1]);
@@ -7406,7 +7410,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 shader_first_visit("pipeline", vh, fh, ph);
                 if (prep_check_on()) {
                     ShaderRec rec;
-                    rec_from_state(&rec, vkey.flip_x, mode);
+                    rec_from_state(&rec, vkey.flip_x, mode, &k);
                     prep_check(&k, vh, fh, &rec);
                 }
                 pp = calloc(1, sizeof *pp);

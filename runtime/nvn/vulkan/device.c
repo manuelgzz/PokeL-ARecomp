@@ -1007,10 +1007,13 @@ static void create_device(void) {
         vkp_vkCmdSetDepthTestEnable = NULL, vkp_vkCmdSetDepthWriteEnable = NULL, vkp_vkCmdSetDepthCompareOp = NULL,
         vkp_vkCmdSetStencilTestEnable = NULL, vkp_vkCmdSetStencilOp = NULL;
     g_vkc.fixed_depth = g_vkc.no_eds1 || radv_fixed_state;
+    g_vkc.honor_color_depth_clamp = radv_fixed_state && strstr(g_vk.props.deviceName, "RADV STRIX1") != NULL;
     if (g_vkc.fixed_depth)
         vkp_vkCmdSetDepthTestEnable = NULL, vkp_vkCmdSetDepthWriteEnable = NULL, vkp_vkCmdSetDepthCompareOp = NULL;
     if (radv_fixed_state)
         LOG("[vk] RADV 26.3.1: using fixed depth state\n");
+    if (g_vkc.honor_color_depth_clamp)
+        LOG("[vk] RADV STRIX1: honoring guest depth clamp in color passes\n");
     g_vkc.no_eds2 = !vkp_vkCmdSetDepthBiasEnable || !vkp_vkCmdSetPrimitiveRestartEnable;
     if (g_vkc.no_eds2) vkp_vkCmdSetDepthBiasEnable = NULL, vkp_vkCmdSetPrimitiveRestartEnable = NULL;
     LOG("[vk] Vulkan %u.%u%s: dynamic rendering %s, synchronization2 %s, extended dynamic state %s / %s\n",
