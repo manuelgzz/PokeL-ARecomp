@@ -1,6 +1,6 @@
 # Estado de PokeL-ARecomp en Linux
 
-**Actualizado el 22 de diciembre de 2026** · Base v0.27.3 · Rama local `main`
+**Actualizado el 22 de diciembre de 2026** · Base v0.27.4 · Rama local `main`
 
 La compilación de prueba funciona en la Radeon 890M. Los diálogos se leen y el usuario confirmó la corrección del suelo. Se amplió el ajuste a ramas y rocas. Falta validar los pinos y otras zonas durante una partida normal.
 

@@ -1,0 +1,54 @@
+name: Publish Linux AppImage
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: Linux x86_64 AppImage and release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Docker Container
+        run: docker build -t za-linux-build -f tools/linux/Containerfile tools/linux
+
+      - name: Compile AppImage
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src za-linux-build bash -euo pipefail -c '
+            apt-get update
+            apt-get install -y --no-install-recommends dotnet-sdk-8.0 python3-venv python-is-python3 || apt-get install -y --no-install-recommends dotnet-sdk-8.0 python3-venv
+            [ -x /usr/bin/python ] || ln -sf /usr/bin/python3 /usr/bin/python
+            git config --global --add safe.directory /src
+            PYTHON=python3.12 tools/za/dist-linux.sh'
+
+      - name: Rename Output AppImage
+        shell: bash
+        run: |
+          mkdir -p build/dist
+          for f in build/dist/*.AppImage; do
+            [ -f "$f" ] || continue
+            cp -v "$f" "build/dist/PokeL-ARecomp-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
+          done
+          test -f "build/dist/PokeL-ARecomp-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
+
+      - name: Create Linux Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "PokeL-ARecomp ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          prerelease: false
+          draft: false
+          body: |
+            Linux AppImage release for Pokémon Legends: Arceus (1.1.1).
+
+            Includes the Vulkan lighting correction for the violet/rosy tint.
+          files: build/dist/PokeL-ARecomp-${{ github.ref_name }}-linux-x86_64.AppImage
