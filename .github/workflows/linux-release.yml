@@ -33,11 +33,6 @@ jobs:
       - name: Rename Output AppImage
         shell: bash
         run: |
-          mkdir -p build/dist
-          for f in build/dist/*.AppImage; do
-            [ -f "$f" ] || continue
-            cp -v "$f" "build/dist/PokeL-ARecomp-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
-          done
           test -f "build/dist/PokeL-ARecomp-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
 
       - name: Create Linux Release

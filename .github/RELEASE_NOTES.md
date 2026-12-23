@@ -1,4 +1,4 @@
-### Highlights of Version v0.27.4
+### Highlights of Version v0.27.5
 
 Correcciones de renderizado Vulkan para Pokémon Legends: Arceus en Linux, incluyendo el tinte violeta/rosado de iluminación en suelo, ramas, rocas y laderas, además de compatibilidad de estado de profundidad para RADV STRIX1.
 
