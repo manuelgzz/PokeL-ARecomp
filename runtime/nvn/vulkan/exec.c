@@ -1511,6 +1511,7 @@ static uint32_t tex_wh[2][64][2];
 static VkFormat pass_color[8], pass_depth, pass_stencil;
 static uint32_t pass_ncolor, pass_samples = 1, pass_w, pass_h, pass_layers = 1;
 static int debug_pass_no;
+static unsigned debug_pass_draws;
 // (draw_indirect) the draw being made reads its parameters on the GPU: offset in the guest memory window's buffer
 static bool g_ind_gpu;
 static VkDeviceSize g_ind_off;
@@ -1590,6 +1591,7 @@ static void vk_end_pass_at(int line) {
         if (multi && renderer_present_count() != debug_pass_frame) { debug_pass_frame = renderer_present_count(); debug_pass_no = 0; }
         if (multi) snprintf(path, sizeof path, "build/pass_%llu_%03d.png", (unsigned long long)debug_pass_frame, debug_pass_no++);
         else snprintf(path, sizeof path, "build/pass_%03d.png", debug_pass_no++);
+        LOG("[capture] %s draws=%u\n", path, debug_pass_draws);
         renderer_save_texture_tex(st.rt.color[0]->backend, path);
         for (int ci = 1; ci < st.rt.ncolor; ci++) {  // (multiple render targets: the others as _c<i>)
             if (!st.rt.color[ci] || !st.rt.color[ci]->backend) continue;
@@ -1829,6 +1831,7 @@ static void begin_pass(void) {
     rec_CmdBeginRendering(cb, &ri);
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
+    if (g_debug_frame) debug_pass_draws = 0;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -1907,23 +1910,14 @@ static const VkDynamicState DYN[] = {
 #define NDYN (sizeof DYN / sizeof DYN[0])
 // The dynamic states the pipelines take: without extended dynamic state 1 / 2 (vk.h VkCompat), their states (DYN[7..14],
 // DYN[15..16]) go into the pipelines instead.
-// (made once, but by whichever builds come first - Pokémon Z-A's startup shader preparation starts dozens on the
-// workers at once: each fills its own copy and stores the same values, then the count. The shared count it counted up
-// before ran past the array when two threads filled it together - garbage dynamic states, an NVIDIA driver crash in
-// vkCreateGraphicsPipelines about 1 start in 6)
-static const VkDynamicState *dyn_states(uint32_t *n) {
-    static VkDynamicState d[NDYN];
-    static _Atomic uint32_t nd;
-    uint32_t c = atomic_load(&nd);
-    if (!c) {
-        VkDynamicState t[NDYN];
-        for (uint32_t i = 0; i < NDYN; i++)
-            if (!(g_vkc.no_eds1 && i >= 7 && i <= 14) && !(g_vkc.no_eds2 && i >= 15)) t[c++] = DYN[i];
-        memcpy(d, t, sizeof t);
-        atomic_store(&nd, c);
+static uint32_t fill_dyn_states(VkDynamicState *states) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < NDYN; i++) {
+        if ((g_vkc.no_eds1 && i >= 7 && i <= 14) || (g_vkc.no_eds2 && i >= 15) ||
+            (g_vkc.fixed_depth && i >= 10 && i <= 12)) continue;
+        states[count++] = DYN[i];
     }
-    *n = c;
-    return d;
+    return count;
 }
 
 // Fixed-function state that isn't part of a pipeline is set explicitly on every bind (it persists across pipelines).
@@ -1997,17 +1991,16 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         if ((int)i == index) cba[i].colorWriteMask = mask & 0xF;
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = pass_ncolor, .pAttachments = cba};
-    if (g_vkc.no_eds1) {  // (what clear() sets as dynamic state otherwise)
+    if (g_vkc.fixed_depth)
         ds.depthTestEnable = ds.depthWriteEnable = depth, ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    if (g_vkc.no_eds1) {  // (what clear() sets as dynamic state otherwise)
         ds.stencilTestEnable = stencil;
         ds.front = ds.back = (VkStencilOpState){VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
                                                 VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, 0};
         rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     }
-    uint32_t ndyn;
-    const VkDynamicState *dyns = dyn_states(&ndyn);  // (Vulkan 1.2 without extended dynamic state: fewer)
     VkDynamicState dyn[NDYN + 1];
-    memcpy(dyn, dyns, ndyn * sizeof *dyn);
+    uint32_t ndyn = fill_dyn_states(dyn);
     fullscreen_vertex_dyn(dyn, &ndyn, NDYN + 1);
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = ndyn, .pDynamicStates = dyn};
@@ -2908,10 +2901,13 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
     c->ms = (VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     c->ds = (VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (g_vkc.fixed_depth) {
+        const FixedState *f = &k->fx;
+        c->ds.depthTestEnable = f->dt, c->ds.depthWriteEnable = f->dw, c->ds.depthCompareOp = (VkCompareOp)f->dop;
+    }
     if (g_vkc.no_eds1) {
         const FixedState *f = &k->fx;
         if (!k->restart) c->ia.topology = (VkPrimitiveTopology)f->topo;  // (restart: its strip, above)
-        c->ds.depthTestEnable = f->dt, c->ds.depthWriteEnable = f->dw, c->ds.depthCompareOp = (VkCompareOp)f->dop;
         c->ds.stencilTestEnable = f->sten;
         for (int s = 0; s < 2; s++) {
             VkStencilOpState *o = s ? &c->ds.back : &c->ds.front;
@@ -2935,9 +2931,7 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
     }
     c->cb = (VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                   .attachmentCount = k->ncolor, .pAttachments = c->cba};
-    uint32_t ndyn;
-    const VkDynamicState *dyns = dyn_states(&ndyn);  // (Vulkan 1.2 without extended dynamic state: fewer)
-    memcpy(c->dyn, dyns, ndyn * sizeof *dyns);
+    uint32_t ndyn = fill_dyn_states(c->dyn);
     if (g_vk.vids) c->dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
     c->dy = (VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                                .dynamicStateCount = ndyn, .pDynamicStates = c->dyn};
@@ -4044,6 +4038,40 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (size > r.size && r.size) size = r.size;
     if (size < 16) size = 16;
+    // Arceus uses the same CB3 material table in every deferred-lighting variant.
+    // The first two entries are grazing-angle tints. Never modify the shared guest UBO.
+    if (!g_game_is_la && stage == 1 && k == 3 && size == 2472) {
+        static int suppress = -1;
+        if (suppress < 0) {
+            const char *v = getenv("LARECOMP_NO_VIOLET_RIM");
+            suppress = v && !strcmp(v, "1");
+        }
+        if (suppress) {
+            float copy[2472 / sizeof(float)];
+            memcpy(copy, (const void *)(uintptr_t)r.addr, sizeof copy);
+            unsigned changed = 0;
+            for (int j = 20; j <= 21; j++) {
+                float *rim = copy + j * 4;
+                if (fabsf(rim[0] - 0.456411f) < 0.001f && fabsf(rim[1] - 0.187821f) < 0.001f &&
+                    fabsf(rim[2] - 0.737911f) < 0.001f && rim[3] > 0.0f) {
+                    rim[3] = 0.0f;
+                    changed |= 1u << (j - 20);
+                }
+            }
+            if (changed) {
+                static uint64_t logged_hash[16];
+                unsigned slot = 0;
+                while (slot < sizeof logged_hash / sizeof logged_hash[0] && logged_hash[slot] && logged_hash[slot] != g_cur_fs_hash)
+                    slot++;
+                if (slot < sizeof logged_hash / sizeof logged_hash[0] && !logged_hash[slot]) {
+                    logged_hash[slot] = g_cur_fs_hash;
+                    LOG("[vk] Arceus: violet rim disabled fs=%016llx material mask=%u\n",
+                        (unsigned long long)g_cur_fs_hash, changed);
+                }
+                return ubo_span(vk_transient_copy(copy, size, 256), size);
+            }
+        }
+    }
     // F1 > Video > Field of view: the scene camera's projection rows scaled (clip x and y alike). The window's shape
     // is not done here any more: Pokémon Legends: Arceus's projection builder takes it (tools/pla_patches.py,
     // runtime/hle/widescreen.c rt_pla_proj_aspect, PR #6) - scaling clip x here as well would widen the view twice.
@@ -4551,10 +4579,14 @@ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no
 // The whole heap as one userptr import (not chunks) on AMD: each submission has amdgpu check all of its pages
 static bool heap_whole_userptr(void) { return gmem_userptr && !gc_lazy && g_vk.props.vendorID == 0x1002; }
 
-void backend_guest_heap_prepare(void) {
+void backend_guest_heap_prepare(bool graphics_use_heap) {
     gmem_userptr = false;
 #ifdef __linux__
-    guest_heap_dmabuf();
+    // Arceus shaders address the separate physical pool selected by gwin_pick().
+    // Prebinding HEAP_BASE here would make gmem_info() reuse the wrong buffer.
+    if (graphics_use_heap) guest_heap_dmabuf();
+#else
+    (void)graphics_use_heap;
 #endif
     if (!g_vk.dev) return;
     gmem_chunk_shift();  // (the chunk / lazy decision, before the first draw binds anything)
@@ -6485,6 +6517,13 @@ static void prep_pipeline(void *arg) {
     const PipeIn in = {r->attrib, r->nattrib, r->stream, r->nstream, r->color, r->channel_mask, r->blend_on, r->blend,
                        r->a2c, r->topo, r->poly_fill};
     pipe_key_fill(&a->pp->k, pr, &in, color, ncolor, depth, stencil, r->samples ? r->samples : 1, NULL);
+    if (g_vkc.fixed_depth) {
+        a->pp->k.fx.dt = r->depth_test;
+        a->pp->k.fx.dw = r->depth_write;
+        a->pp->k.fx.dop = r->depth_compare;
+        a->pp->k.depth_clamp = r->depth_clamp;
+        a->pp->k.restart = g_vkc.no_eds2 && r->restart;
+    }
     uint64_t ph = hash_words(0xcbf29ce484222325ull, &a->pp->k, sizeof a->pp->k);
     if (!ph) ph = 1;
     // Another record makes the same pipeline (with dynamic vertex input: every record differing only in its vertex
@@ -6558,6 +6597,8 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
     }
     // (a translation that fails later counts as prepared here: renderer_prepare_end logs those)
     if (atomic_load(&p->state) == 2) return false;
+    // Older records can still warm the shaders, but lack the state for this pipeline.
+    if (g_vkc.no_eds1 || (g_vkc.fixed_depth && !r->has_fixed_depth)) return true;
     PrepPipe *a = calloc(1, sizeof *a);
     a->pp = calloc(1, sizeof *a->pp);
     a->pp->k.prog = p;
@@ -6846,7 +6887,7 @@ static void xfb_note(void) {
 }
 
 // The draw's state as a variant record (shader_prep.h; as renderer.m: both backends record the same lines)
-static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
+static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode, const PipeKey *key) {
     memset(r, 0, sizeof *r);
     r->kind = 'G';
     r->vs = shader_stage_hash(&st.program->stages[0]);
@@ -6877,6 +6918,14 @@ static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
     r->a2c = st.ms[0xC] != 0;
     r->topo = shader_topo_class(mode);
     r->poly_fill = st.poly[2] != 1;
+    if (g_vkc.fixed_depth && !g_vkc.no_eds1) {
+        r->has_fixed_depth = true;
+        r->depth_test = key->fx.dt;
+        r->depth_write = key->fx.dw;
+        r->depth_compare = key->fx.dop;
+        r->depth_clamp = key->depth_clamp;
+        r->restart = key->restart;
+    }
 }
 
 // LARECOMP_PREP_CHECK=1 (diagnostics): a pipeline the game builds although its shaders were prepared - logs the
@@ -7312,6 +7361,14 @@ static void draw_(CmdRec *r, bool indexed) {
         if (gfx_back_pending) gfast_finish_gfx(gcb);  // (the earlier storing draw's bytes, before gfast_buf is refilled)
         gfast_gfx_emit(gcb);
     }
+    // On capture frames only, isolate a selected fragment shader between two
+    // stored passes. Keep normal rendering and transform feedback untouched.
+    bool isolate_draw = false;
+    if (g_debug_frame && !xfb_on && st.rt.ncolor && st.rt.color[0]) {
+        const char *selected = ENV("LARECOMP_CAPTURE_FS");
+        isolate_draw = selected && g_cur_fs_hash && strtoull(selected, NULL, 16) == g_cur_fs_hash;
+        if (isolate_draw) vk_end_pass();
+    }
     begin_pass();
     if (lighting) gtao_mark(st.rt.ncolor ? st.rt.color[0] : NULL);
     VkCommandBuffer cb = vk_cmd();
@@ -7340,11 +7397,12 @@ static void draw_(CmdRec *r, bool indexed) {
     static int noclamp = -1, clamp_color = -1;  // LARECOMP_VK_NO_DEPTH_CLAMP=1: ignored; LARECOMP_VK_CLAMP_COLOR=1: in every pass
     if (noclamp < 0) noclamp = ENV("LARECOMP_VK_NO_DEPTH_CLAMP") != NULL, clamp_color = ENV("LARECOMP_VK_CLAMP_COLOR") != NULL;
     bool square_depth = st.rt.depth && st.rt.depth->width == st.rt.depth->height;
-    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_ncolor || !pass_depth || square_depth || clamp_color);
+    bool allow_color_clamp = clamp_color || (!g_game_is_la && g_vkc.honor_color_depth_clamp);
+    uint8_t dclamp = st.depth_clamp && !noclamp && (!pass_ncolor || !pass_depth || square_depth || allow_color_clamp);
     uint8_t restart = g_vkc.no_eds2 && st.prim_restart && native && (mode == 3 || mode == 5);  // (as SS_PRE below)
     FixedState fx;
     fixed_state(&fx, vkey.flip_x, vkey.flip_y, native, topo);
-    bool memo_on = key_memo_on() && !g_vkc.no_eds1;  // (no extended dynamic state: the whole fixed state is in the key)
+    bool memo_on = key_memo_on() && !g_vkc.fixed_depth;  // (the memo does not track fixed depth)
     if (memo_on && !pr->pmemo) pr->pmemo = calloc(1, sizeof *pr->pmemo);
     struct PipeMemo *pm = memo_on ? pr->pmemo : NULL;
     int nat = st.nattrib < 0 ? 0 : st.nattrib > 16 ? 16 : st.nattrib, nst = st.nstream < 0 ? 0 : st.nstream > 16 ? 16 : st.nstream;
@@ -7367,6 +7425,11 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         k.depth_clamp = dclamp, k.restart = restart;
         if (g_vkc.no_eds1) k.fx = fx;
+        else if (g_vkc.fixed_depth) {
+            k.fx.dt = fx.dt;
+            k.fx.dw = fx.dw;
+            k.fx.dop = fx.dop;
+        }
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
         KvEnt *pslot = kv_find(&pipe_kv, ph);
@@ -7374,7 +7437,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (!pp) {
             if (shader_rec_recording()) {
                 ShaderRec rec;
-                rec_from_state(&rec, vkey.flip_x, mode);
+                rec_from_state(&rec, vkey.flip_x, mode, &k);
                 shader_rec_note(&rec);
                 shader_seen_code(rec.vs, &st.program->stages[0]);  // (their code for the next start's preparation)
                 shader_seen_code(rec.fs, &st.program->stages[1]);
@@ -7386,7 +7449,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 shader_first_visit("pipeline", vh, fh, ph);
                 if (prep_check_on()) {
                     ShaderRec rec;
-                    rec_from_state(&rec, vkey.flip_x, mode);
+                    rec_from_state(&rec, vkey.flip_x, mode, &k);
                     prep_check(&k, vh, fh, &rec);
                 }
                 pp = calloc(1, sizeof *pp);
@@ -7834,6 +7897,11 @@ static void draw_(CmdRec *r, bool indexed) {
         memcpy(dl_snap[(dl_n - 1) & (DL_N - 1)], (const void *)(uintptr_t)(gwin_base + gmem_lo + g_ind_off), 20);
     }
     if (dl_on > 0) vk_checkpoint(cb, dl_n);
+    if (g_debug_frame) {
+        LOG("[capture] draw=%u fs=%016llx count=%u indexed=%d isolated=%d\n",
+            ++debug_pass_draws, (unsigned long long)g_cur_fs_hash, (unsigned)count, indexed, isolate_draw);
+        if (isolate_draw) vk_end_pass();
+    }
     stat_draws++;
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {
@@ -7873,11 +7941,13 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
             for (int k = 0; k < 16; k++) LOG(" %.4g", v[k]);
             LOG("\n");
         }
-        for (int c = 0; c < 18; c++) {
-            if (!((pr->fi->cbuf_mask >> c) & 1) || !st.ubuf[1][c].addr) continue;
-            const float *u = (const float *)(uintptr_t)st.ubuf[1][c].addr;
-            LOG("[draw]   fcb%d %llx size %u:", c, (unsigned long long)st.ubuf[1][c].addr, (unsigned)st.ubuf[1][c].size);
-            for (int k = 0; k < 96 && k * 4 < (int)st.ubuf[1][c].size; k++) LOG(" %.6g", u[k]);
+        // Match cbuf_info: slots 0..2 are reserved, guest UBO 0 starts at CB3.
+        for (int c = 3; c < 18; c++) {
+            Range r = st.ubuf[1][c - 3];
+            if (!((pr->fi->cbuf_mask >> c) & 1) || !r.addr) continue;
+            const float *u = (const float *)(uintptr_t)r.addr;
+            LOG("[draw]   fcb%d %llx size %u:", c, (unsigned long long)r.addr, (unsigned)r.size);
+            for (int k = 0; k < 96 && (k + 1) * sizeof(float) <= r.size; k++) LOG(" %.6g", u[k]);
             LOG("\n");
         }
         for (int c = 0; c < 18; c++) {  // vertex cbufs (bone palettes...) and storage buffer 0
@@ -7894,6 +7964,12 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
             LOG("\n");
         }
     }
+    // Capture the selected draw's 2D inputs before the lighting pass overwrites them.
+    // The ordinary texture dump is capped across frames and can miss these targets.
+    const char *inputs = ENV("LARECOMP_CAPTURE_INPUTS");
+    bool dump_inputs = inputs && g_cur_fs_hash && strtoull(inputs, NULL, 16) == g_cur_fs_hash;
+    static unsigned input_id;
+    unsigned draw_id = dump_inputs ? ++input_id : 0;
     for (int i = 0; i < pr->fi->ntex && i < 64; i++) {  // fragment textures: guest size / format, allocation, scale
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
         const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
@@ -7910,6 +7986,12 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
                 LOG(" view mask %#x layers %u+%u swz %u%u%u%u fmt %#x", e->view.setmask, e->view.min_layer, e->view.num_layers, e->view.swizzle[0], e->view.swizzle[1],
                     e->view.swizzle[2], e->view.swizzle[3], e->view.format);
             LOG("\n");
+        }
+        if (dump_inputs && b && t->target == 1 && b->layers == 1 && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+            char path[128];
+            snprintf(path, sizeof path, "build/input_%llu_%u_t%02d.png",
+                     (unsigned long long)renderer_present_count(), draw_id, i);
+            renderer_save_texture_tex((TexBackend *)b, path);
         }
         if (t->format == 0x1 && t->width >= 256 && t->addr) {  // (R8 atlases, e.g. a glyph cache: guest bytes vs the GPU copy)
             const uint8_t *g = (const uint8_t *)(uintptr_t)t->addr;

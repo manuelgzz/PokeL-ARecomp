@@ -1,3 +1,20 @@
+### Highlights of Version v0.27.3
+
+Correcciones de renderizado Vulkan para Pokémon Legends: Arceus en Linux, incluyendo el tinte violeta/rosado de iluminación en suelo, ramas, rocas y laderas, además de compatibilidad de estado de profundidad para RADV STRIX1.
+
+> [!NOTE]
+> **No rebuild needed.** The game code from v0.27.2 is kept as it is. The shaders may be prepared again once on the first start.
+>
+> 🇧🇷 **Não precisa recompilar.** O código do jogo da v0.27.2 continua igual. Os shaders podem ser preparados de novo uma vez na primeira abertura.
+
+#### 🎨 Vulkan / Linux
+- Detects Arceus lighting variants by their CB3 material contents instead of only two shader hashes.
+- Disables the two violet grazing-angle material terms in a transient UBO copy, without modifying game textures.
+- Uses fixed depth state on affected RADV STRIX1 configurations to avoid dynamic-state problems.
+- Adds F9 pass draw-count diagnostics for comparing intermediate render passes.
+
+---
+
 ### Highlights of Version v0.27.2 (fix release)
 
 Louder sound by default, CPUs with only AVX1 confirmed, update notices on the start screen, clearer log names, and a set of small fixes that make problems easier to report and solve. No game code rebuild.
